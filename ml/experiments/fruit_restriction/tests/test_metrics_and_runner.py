@@ -23,16 +23,23 @@ def test_match_requires_same_class_and_is_one_to_one():
     assert not match_predictions([2], [1], np.array([[0.9]])).any()
 
 
-def test_perfect_predictions_give_ap_of_0_995():
-    # The 101-point interpolation used by Ultralytics caps a perfect AP at 0.995.
-    assert compute_ap(np.array([1.0]), np.array([1.0])) == pytest.approx(0.995, abs=1e-6)
+def test_perfect_predictions_give_ap_of_one():
+    assert compute_ap(np.array([1.0]), np.array([1.0])) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_matching_is_by_confidence_rank_not_by_best_iou():
+    # prediction 0 (highest confidence) has IoU 0.6, prediction 1 has IoU 0.9
+    iou = np.array([[0.6, 0.9]])
+    tp = match_predictions([0, 0], [0], iou)
+    assert tp[0, 0] and not tp[1, 0]          # rank 0 claims the box at IoU 0.5
+    assert not tp[0, 5] and tp[1, 5]          # at IoU 0.75 rank 0 misses, rank 1 hits
 
 
 def test_evaluate_perfect_and_empty():
     gts = {"a": [(0, (0, 0, 10, 10))], "b": [(1, (0, 0, 10, 10))]}
     perfect = {"a": [(0, 0.9, (0, 0, 10, 10))], "b": [(1, 0.9, (0, 0, 10, 10))]}
     r = evaluate(perfect, gts, 3, 0.25)
-    assert r["map50"] == pytest.approx(0.995, abs=1e-6)
+    assert r["map50"] == pytest.approx(1.0, abs=1e-6)
     assert r["precision_macro"] == 1.0 and r["recall_macro"] == 1.0
     r0 = evaluate({}, gts, 3, 0.25)
     assert r0["map50"] == 0.0 and r0["recall_macro"] == 0.0
