@@ -149,6 +149,17 @@ def main():
     import torch
     from PIL import Image
     from ultralytics import YOLO
+    from ultralytics.utils import nms as _nms
+
+    # YOLO.val() uses multi-label NMS; predict() does not. Use the same NMS as val()
+    # so that condition A is comparable with the original test_metrics.json.
+    _orig_nms = _nms.non_max_suppression
+
+    def _multi_label_nms(*a, **k):
+        k["multi_label"] = True
+        return _orig_nms(*a, **k)
+
+    _nms.non_max_suppression = _multi_label_nms
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -161,12 +172,15 @@ def main():
     classifier = YOLO(args.fruit_weights)
 
     raw, gts, fruit_true, clf = {}, {}, {}, {}
+    size_mismatch = []
     for p in images:
-        w, h = Image.open(p).size
-        gts[p.name] = read_yolo_labels(Path(args.labels) / (p.stem + ".txt"), w, h)
         fruit_true[p.name] = fruit_from_filename(p.name)
         r = detector.predict(str(p), conf=args.conf_map, iou=args.nms_iou, imgsz=args.imgsz,
                              max_det=300, verbose=False, device=args.device)[0]
+        h, w = r.orig_shape[:2]
+        if (w, h) != Image.open(p).size:
+            size_mismatch.append(p.name)
+        gts[p.name] = read_yolo_labels(Path(args.labels) / (p.stem + ".txt"), w, h)
         raw[p.name] = [Detection(int(c), float(s), tuple(map(float, b)))
                        for b, s, c in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy(),
                                           r.boxes.cls.cpu().numpy())]
@@ -216,7 +230,13 @@ def main():
             "map50_95_ours": a["map50_95"], "map50_95_val": ref["mAP50-95"],
             "note": "same weights and split; small differences come from predict() vs val() "
                     "preprocessing. A large gap means the evaluator must be fixed before use."}
+    summary["images_with_exif_size_mismatch"] = len(size_mismatch)
     (out / "results.json").write_text(json.dumps(summary, indent=2))
+    print("images whose size differs between PIL and the model:", len(size_mismatch))
+    if args.reference_metrics:
+        c = summary["crosscheck_A_vs_yolo_val"]
+        print("CROSSCHECK mAP50 ours", round(c["map50_ours"], 4), "vs val", round(c["map50_val"], 4),
+              "-> OK" if abs(c["map50_ours"] - c["map50_val"]) <= 0.03 else "-> WARNING: do not use these results")
 
     with open(out / "summary.csv", "w", newline="") as f:
         wr = csv.writer(f)

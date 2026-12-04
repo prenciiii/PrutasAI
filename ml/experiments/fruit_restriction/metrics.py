@@ -1,8 +1,8 @@
 """Detection metrics that follow the Ultralytics validation procedure.
 
 Matching rule (per image, per IoU threshold 0.50:0.05:0.95), AP interpolation
-(101 points) and the greedy one-to-one matching are written to mirror
-ultralytics.engine.validator / ultralytics.utils.metrics so that condition A
+(101 points) and the rank-ordered greedy matching are ported from Ultralytics 8.4
+(ultralytics.utils.metrics._match_iou, compute_ap, ap_per_class) so that condition A
 can be cross-checked against the test_metrics.json produced by YOLO.val().
 """
 from __future__ import annotations
@@ -30,33 +30,39 @@ def box_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def match_predictions(pred_cls, true_cls, iou) -> np.ndarray:
-    """Boolean (n_pred, 10) matrix: is each prediction a true positive at each IoU."""
+    """Boolean (n_pred, 10) matrix: is each prediction a true positive at each IoU.
+
+    Predictions must be ordered by descending confidence. Each prediction, in rank
+    order, takes the best still-unmatched ground truth of its class (COCO-style
+    greedy matching, as in Ultralytics 8.4 ``_match_iou``).
+    """
     pred_cls = np.asarray(pred_cls)
     true_cls = np.asarray(true_cls)
-    correct = np.zeros((len(pred_cls), len(IOU_THRESHOLDS)), dtype=bool)
-    if len(pred_cls) == 0 or len(true_cls) == 0:
-        return correct
-    iou = iou * (true_cls[:, None] == pred_cls[None, :])
-    for i, th in enumerate(IOU_THRESHOLDS):
-        matches = np.array(np.nonzero(iou >= th)).T
-        if matches.shape[0]:
-            if matches.shape[0] > 1:
-                matches = np.concatenate(
-                    [matches, iou[matches[:, 0], matches[:, 1]][:, None]], 1)
-                matches = matches[matches[:, 2].argsort()[::-1]]
-                matches = matches[np.unique(matches[:, 1], return_index=True)[1]]
-                matches = matches[matches[:, 2].argsort()[::-1]]
-                matches = matches[np.unique(matches[:, 0], return_index=True)[1]]
-            correct[matches[:, 1].astype(int), i] = True
-    return correct
+    n_pred = len(pred_cls)
+    result = np.zeros((n_pred, len(IOU_THRESHOLDS)), dtype=bool)
+    if n_pred == 0 or len(true_cls) == 0:
+        return result
+    iou = np.asarray(iou) * (true_cls[:, None] == pred_cls[None, :])
+    matched = np.zeros((iou.shape[0], len(IOU_THRESHOLDS)), dtype=bool)
+    cols = np.arange(len(IOU_THRESHOLDS))
+    for j in np.flatnonzero((iou >= IOU_THRESHOLDS.min()).any(0)):
+        available = np.where(matched, 0, iou[:, j, None])
+        k = available.argmax(0)
+        hits = available[k, cols] >= IOU_THRESHOLDS
+        result[j] = hits
+        matched[k, cols] |= hits
+    return result
+
+
+_AP_X = np.linspace(0, 1, 101)  # COCO recall thresholds
 
 
 def compute_ap(recall: np.ndarray, precision: np.ndarray) -> float:
-    mrec = np.concatenate(([0.0], recall, [1.0]))
-    mpre = np.concatenate(([1.0], precision, [0.0]))
-    mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))
-    x = np.linspace(0, 1, 101)
-    return float(_trapz(np.interp(x, mrec, mpre), x))
+    """COCO-style AP at 101 recall thresholds (as in Ultralytics 8.4)."""
+    recall = np.asarray(recall, dtype=float)
+    mpre = np.concatenate(([1.0], np.asarray(precision, dtype=float), [0.0], [0.0]))
+    np.maximum.accumulate(mpre[::-1], out=mpre[::-1])
+    return float(mpre[1 + np.searchsorted(recall, _AP_X)].mean())
 
 
 def average_precision(tp, conf, pred_cls, target_cls, n_classes):
@@ -70,17 +76,20 @@ def average_precision(tp, conf, pred_cls, target_cls, n_classes):
         n_gt = int((target_cls == c).sum())
         if n_gt == 0:
             continue
-        sel = pred_cls == c
-        if not sel.any():
+        idx = np.flatnonzero(pred_cls == c)
+        if idx.size == 0:
             ap[c] = 0.0
             continue
-        order = np.argsort(-conf[sel])
-        tpc = np.cumsum(tp[sel][order], axis=0)
-        fpc = np.cumsum(~tp[sel][order], axis=0)
-        recall = tpc / (n_gt + 1e-16)
-        precision = tpc / (tpc + fpc)
+        idx = idx[np.argsort(-conf[idx], kind="stable")]
         for j in range(len(IOU_THRESHOLDS)):
-            ap[c, j] = compute_ap(recall[:, j], precision[:, j])
+            correct = tp[idx, j]
+            if j == 0:
+                ranks = np.arange(1, correct.size + 1)
+                tpc = correct.cumsum()
+            else:
+                ranks = np.flatnonzero(correct) + 1
+                tpc = np.arange(1, ranks.size + 1)
+            ap[c, j] = compute_ap(tpc / n_gt, tpc / ranks)
     return ap
 
 
@@ -104,6 +113,8 @@ def evaluate(preds_by_image, gts_by_image, n_classes, conf_pr=0.25):
     are computed from the detections with conf >= conf_pr at IoU 0.50.
     """
     ids = sorted(gts_by_image)
+    # matching is rank based, so every image's detections are ordered by confidence
+    preds_by_image = {k: sorted(v, key=lambda p: -p[1]) for k, v in preds_by_image.items()}
     all_tp, all_conf, all_pcls, all_tcls = [], [], [], []
     tp_img = np.zeros((len(ids), n_classes))
     fp_img = np.zeros((len(ids), n_classes))
